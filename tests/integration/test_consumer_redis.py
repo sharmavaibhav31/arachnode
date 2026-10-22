@@ -83,7 +83,7 @@ async def redis_client(redis_url):
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _make_event(**overrides) -> dict:
+def _make_event(overrides: dict = None) -> dict:
     """Build a synthetic Redis Stream message field dict."""
     base = {
         b"company": b"TestCorp",
@@ -95,7 +95,8 @@ def _make_event(**overrides) -> dict:
         b"location": b"Remote",
         b"posted_at": b"2024-03-01",
     }
-    base.update(overrides)
+    if overrides:
+        base.update(overrides)
     return base
 
 
@@ -110,7 +111,7 @@ class TestProcessMessage:
         from consumer import _process_message, STREAM_NAME, GROUP_NAME
 
         # Publish to the stream
-        fields = _make_event(b"company": b"StreamCorp", b"url": b"https://streamcorp.com/job/1")
+        fields = _make_event({b"company": b"StreamCorp", b"url": b"https://streamcorp.com/job/1"})
         msg_id = await redis_client.xadd(STREAM_NAME, fields)
 
         # Process it directly
@@ -141,11 +142,11 @@ class TestProcessMessage:
         from consumer import _process_message, STREAM_NAME
 
         unique_url = f"https://badstack.com/job/{uuid.uuid4()}"
-        fields = _make_event(
+        fields = _make_event({
             b"company": b"BadStackCo",
             b"url": unique_url.encode(),
             b"stack": b"not-valid-json",
-        )
+        })
         msg_id = await redis_client.xadd(STREAM_NAME, fields)
         # Should not raise
         await _process_message(redis_client, pg_pool, msg_id, fields)
@@ -164,7 +165,7 @@ class TestProcessMessage:
         await redis_client.delete(key)
 
         shared_url = f"https://dedupcorp.com/job/{uuid.uuid4()}"
-        fields = _make_event(b"company": b"DedupCorp", b"url": shared_url.encode())
+        fields = _make_event({b"company": b"DedupCorp", b"url": shared_url.encode()})
 
         msg_id1 = await redis_client.xadd(STREAM_NAME, fields)
         msg_id2 = await redis_client.xadd(STREAM_NAME, fields)
