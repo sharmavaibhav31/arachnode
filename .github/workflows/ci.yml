@@ -31,4 +31,4 @@ jobs:
         env:
           PYTHONPATH: ".:email-generator-service:aggregator-service:crawler-service:scraper-service"
         run: |
-          pytest tests/contract/ tests/unit/ -v --continue-on-collection-errors
+          pytest tests/contract/ tests/unit/ -v

@@ -38,12 +38,23 @@ def test_extract_slug(url, ats, expected_slug):
 
 # ── Dedup key stability ────────────────────────────────────────────────────
 
+def _get_dedup_pipeline():
+    import sys
+    from unittest.mock import MagicMock
+    if "redis" not in sys.modules:
+        try:
+            import redis
+        except ImportError:
+            sys.modules["redis"] = MagicMock()
+    from crawler.pipelines.dedup_pipeline import DeduplicationPipeline
+    return DeduplicationPipeline()
+
+
 def test_dedup_key_is_stable():
     """Same company/role should always produce the same hash key."""
     import hashlib
-    from crawler.pipelines.dedup_pipeline import DeduplicationPipeline
+    pipeline = _get_dedup_pipeline()
 
-    pipeline = DeduplicationPipeline()
     # We can't call open_spider without a real spider, so test the key method directly
     item = {"company": "Razorpay", "role": "Backend Engineer"}
     key1 = pipeline._make_key(item)
@@ -53,8 +64,7 @@ def test_dedup_key_is_stable():
 
 
 def test_dedup_key_is_case_insensitive():
-    from crawler.pipelines.dedup_pipeline import DeduplicationPipeline
-    pipeline = DeduplicationPipeline()
+    pipeline = _get_dedup_pipeline()
 
     item_lower = {"company": "razorpay", "role": "backend engineer"}
     item_upper = {"company": "RAZORPAY", "role": "Backend Engineer"}
