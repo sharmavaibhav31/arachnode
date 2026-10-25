@@ -15,16 +15,18 @@ The dashboard provides a unified view of the entire pipeline. It displays active
 ## Features
 
 ### Job discovery
-- Crawls tech-focused directories (Wellfound, YC Jobs, Remotive) using Scrapy.
-- Scrapes structured job platforms (Naukri, LinkedIn, Internshala) via Playwright browser automation.
+- Crawls tech-focused directories (Wellfound, YC Jobs, Remotive, Cutshort, Glassdoor, GitHub Orgs) using Scrapy.
+- Scrapes structured job platforms (Naukri, LinkedIn, Internshala, Unstop) via Playwright browser automation.
+- Runs on-demand intent-driven searches across DuckDuckGo and public ATS APIs (Lever, Greenhouse, Ashby).
 - Normalizes job events and aggregates them into a central PostgreSQL database.
 - Deduplicates identical job postings intelligently based on company and role.
 
-### Outreach automation
+### Outreach & referral automation
 - Queries the GitHub API and uses OSINT techniques to find technical stakeholders and recruiters for specific companies.
 - Validates discovered email addresses via SMTP checks.
-- Generates context-aware cold emails using locally hosted LLM models (Ollama/Mistral) and Jinja2 templates.
+- Generates context-aware cold emails using locally hosted LLM models (Ollama/Mistral) and Jinja2 templates, plus Gemini AI chat, resume tuning, and email drafting.
 - Enqueues draft outbound emails for manual review and Gmail sending.
+- Imports LinkedIn connections CSV exports in the Referral Service, classifies contacts by role, drafts personalized referral messages, and manages a daily outreach queue paired with the `arachnode-extension/` browser extension (never auto-sends).
 
 ### Tracking & dashboard
 - Proxies all backend services through a unified API gateway.
@@ -65,17 +67,19 @@ The system uses an event-driven microservice architecture with Python across the
 └─────────────────────┘                           └────────────────────────┘
 ```
 
-| Service | Language/Framework | Port | Responsibility |
+| Service | Language/Framework | Container Port | Responsibility |
 | --- | --- | --- | --- |
-| Crawler | Python / Scrapy | None | Navigates startup directories, extracts job listings, and publishes items to a Redis stream. |
-| Platform Scraper | Python / FastAPI / Playwright | 8001 | Handles on-demand JavaScript-heavy browser scraping for platforms like LinkedIn. |
-| Aggregator | Python / FastAPI / asyncpg | 8000 | Consumes the Redis stream, deduplicates entries, saves to Postgres, and serves job queries. |
-| Contact Discovery | Python / FastAPI / httpx | 8002 | Uses OSINT and GitHub APIs to uncover potential recruiter/manager emails per company. |
-| Email Generator | Python / FastAPI / Ollama | 8003 | Renders Jinja2 templates and interfaces with Ollama to draft contextual cold emails. |
-| Agent Search | Python / FastAPI / DuckDuckGo | 8009 | On-demand intent-driven job search engine with direct ATS integration (Lever, Greenhouse, Ashby). |
+| Crawler | Python / Scrapy / FastAPI | 8004 | Navigates startup directories, extracts job listings, publishes items to a Redis stream, and exposes `/crawl` + `/health`. |
+| Platform Scraper | Python / FastAPI / Playwright | 8000 (fallback 8001) | Handles on-demand JavaScript-heavy browser scraping for platforms like LinkedIn, Naukri, Internshala, and Unstop. |
+| Aggregator | Python / FastAPI / asyncpg | 8000 | Consumes the Redis stream, deduplicates entries, saves to Postgres, and serves job queries and exports. |
+| Contact Discovery | Python / FastAPI / httpx | 8000 (fallback 8002) | Uses OSINT and GitHub APIs to uncover potential recruiter/manager emails per company. |
+| Email Generator | Python / FastAPI / Ollama | 8000 (fallback 8003) | Renders Jinja2 templates and interfaces with Ollama to draft contextual cold emails and digests. |
+| Agent Search | Python / FastAPI / DuckDuckGo | 8009 | On-demand intent-driven job search engine with SSE streaming and direct ATS integration (Lever, Greenhouse, Ashby). |
 | Gemini Agent | Python / FastAPI / google-generativeai | 8010 | Interactive AI chat assistant for job discovery, resume tuning, and email drafting using Gemini 2.0. |
+| Referral | Python / FastAPI / asyncpg | 8011 | Parses LinkedIn connections CSVs, classifies roles, drafts referral outreach, and manages daily queues. |
 | Gateway | Python / FastAPI / Vanilla JS | 8080 | Proxies frontend requests, composes complex workflows, and serves the static dashboard. |
 | Scheduler | Python / APScheduler | None | Periodically triggers crawlers, contact discovery, and automated email drafting. |
+| Arachnode Extension | Chrome / Edge MV3 Extension | — | Loads today's referral queue from the Gateway and pre-fills LinkedIn message drafts for manual review and sending. |
 
 ## Tech stack
 
@@ -183,16 +187,34 @@ containers are not restarted.
 | `POSTGRES_DB` | Yes | `jobsdb` | Target database schema name inside PostgreSQL. |
 | `GATEWAY_PORT` | No | `8080` | External routing port exposed on localhost for the UI and Gateway. |
 | `JOBHUNTER_API_KEY` | No | `""` | API key for Gateway authentication. Leave blank for unauthenticated local development. |
-| **Crawler & Search** | | | |
-| `JOBSEEKER_ROLE` | No | `Backend Engineer` | The primary job role targeted during scraped searches. |
-| `JOBSEEKER_STACK` | No | `Python,FastAPI` | Target developer tools used to filter matching jobs. |
-| **Email & AI Agent** | | | |
-| `GMAIL_ADDRESS` | No | | Senders email used for outbound applications. |
-| `GMAIL_APP_PASSWORD` | No | | Secure remote app password to authorize `smtplib`. |
+| **Crawler, Scraper & Scheduler** | | | |
+| `JOBSEEKER_ROLE` | No | `Backend Engineer` | Comma-separated target job roles used by crawlers and the scheduler. |
+| `JOBSEEKER_STACK` | No | `Python,FastAPI,PostgreSQL,Redis,Go` | Comma-separated tech stack filter (`.env.example` sets a broader sample list). |
+| `SCRAPING_AUTO_ENABLED` | No | `false` | Set `true` to enable automatic scheduled crawling/scraping cycles. |
+| `CRAWL_INTERVAL_HOURS` | No | `8` | Interval (hours) between scheduled crawl runs when auto-scraping is enabled. |
+| `DISCOVER_INTERVAL_HOURS` | No | `24` | Interval (hours) between scheduled contact discovery runs. |
+| `SCRAPER_WAIT_SECS` | No | `60` | Seconds to wait after triggering scraping before counting new jobs. |
+| `DISCOVER_DELAY_SECS` | No | `30` | Delay (seconds) between contact discovery requests per company. |
+| `FOLLOWUP_DAYS` | No | `7` | Days after sending an email before scheduling a follow-up. |
+| **Contacts, Email & AI Agents** | | | |
+| `GITHUB_TOKEN` | No | | GitHub personal access token for contact discovery rate limits. |
+| `GMAIL_ADDRESS` | No | | Sender email used for outbound applications. |
+| `GMAIL_APP_PASSWORD` | No | | Gmail App Password to authorize `smtplib`. |
+| `DIGEST_RECIPIENT_EMAIL` | No | | Optional recipient for weekly digests (defaults to `GMAIL_ADDRESS`). |
 | `YOUR_NAME` | No | `Applicant` | Outbound sender name attached to drafted cold emails. |
 | `YOUR_GITHUB_URL` | No | | Included in footer context for recruiter outreach prompts. |
-| `OLLAMA_BASE_URL` | No | `http://host.docker.internal:11434` | Gateway path to resolve localhost Ollama APIs inside container bridges. |
+| `OLLAMA_BASE_URL` | No | `http://host.docker.internal:11434` | Ollama API endpoint used by Email Generator and Agent Search. |
+| `AGENT_PROVIDER` | No | `ollama` | LLM provider for Agent Search intent parsing (`ollama`, `openai`, or `anthropic`). |
+| `AGENT_MODEL` | No | `mistral` | Model name used by Agent Search (`ollama` default: `mistral`). |
+| `OPENAI_API_KEY` | No | `""` | Optional OpenAI API key when `AGENT_PROVIDER=openai`. |
+| `ANTHROPIC_API_KEY` | No | `""` | Optional Anthropic API key when `AGENT_PROVIDER=anthropic`. |
 | `GEMINI_API_KEY` | No | `""` | Google Gemini API key used by Gemini Agent Service for AI features. |
+| **Referral Outreach** | | | |
+| `REFERRAL_YOUR_NAME` | No | `Applicant` | Sender name used in referral outreach templates. |
+| `REFERRAL_STACK` | No | `Python,FastAPI,PostgreSQL` | Tech stack summary inserted into referral message drafts. |
+| `REFERRAL_OPPORTUNITY_TYPE` | No | `both full-time and internship` | Opportunity type phrased in referral drafts. |
+| `REFERRAL_DAILY_LIMIT` | No | `12` | Default daily queue size (`20` in `.env.example`). |
+| `REFERRAL_TARGET_ROLE` / `REFERRAL_GRADUATION_YEAR` / `REFERRAL_COLLEGE` / `REFERRAL_CGPA` / `REFERRAL_GITHUB` / `REFERRAL_PORTFOLIO` / `REFERRAL_HIGHLIGHT_1` / `REFERRAL_HIGHLIGHT_2` | No | | Additional profile fields in `.env.example` used to personalize referral templates. |
 
 ## Usage
 
@@ -263,15 +285,22 @@ The APScheduler mechanism triggers unattended sweeps continually without manual 
 ├── aggregator-service/          # Persists scraped data; serves jobs REST API
 │   ├── main.py                  # FastAPI route declarations
 │   ├── db.py                    # asyncpg query interfaces
-│   ├── consumer.py              # Background Redis pub-sub listener
+│   ├── consumer.py              # Background Redis stream consumer
 │   └── Dockerfile
+├── arachnode-extension/         # Chrome/Edge MV3 extension for LinkedIn referral queue
+│   ├── manifest.json
+│   ├── background/
+│   ├── content/
+│   ├── popup/
+│   └── README.md
 ├── contact-discovery-service/   # Performs OSINT queries discovering employees
 │   ├── main.py                  # Traces company names to Github API endpoints
 │   ├── storage.py               # Local sync Postgres queries for caching contacts
 │   ├── verifier.py              # Connects to domains tracking SMTP responses
 │   └── Dockerfile               
 ├── crawler-service/             # Emits background job entities into Redis stream
-│   ├── crawler/spiders/         # Target pipeline targets (yc.py, remotive.py)
+│   ├── api.py                   # FastAPI wrapper (/crawl, /health)
+│   ├── crawler/spiders/         # Scrapy spiders (yc, remotive, wellfound, cutshort, glassdoor, github_org)
 │   ├── scrapy.cfg               # Base application scrapy configuration definition
 │   └── Dockerfile
 ├── email-generator-service/     # Local LLM drafting integrations
@@ -289,16 +318,31 @@ The APScheduler mechanism triggers unattended sweeps continually without manual 
 │   ├── dashboard.html           # Single-page vanilla JS UI tracking state
 │   └── Dockerfile
 ├── gemini-agent-service/        # Gemini AI chat, resume tuning, and email drafting agent
-│   ├── main.py                  # Agent endpoints (/chat, /enhance-resume, /draft-email)
+│   ├── main.py                  # Agent endpoints (/agent/chat, /agent/enhance-resume, /agent/draft-email)
 │   ├── agent.py                 # Gemini LLM agent orchestrator
 │   ├── tools.py                 # Tool integrations (job search, resume tuning, email drafting)
+│   └── Dockerfile
+├── referral-service/            # LinkedIn connections CSV import, templates & daily referral queue
+│   ├── main.py                  # Referral API routes (/import, /contacts, /queue/*, /templates, /stats)
+│   ├── classifier.py            # Deterministic role classification
+│   ├── storage.py               # asyncpg persistence for referral_contacts
+│   ├── templates/               # Role-specific Jinja2 outreach templates
+│   ├── README.md
 │   └── Dockerfile
 ├── scheduler/                   # Centralized task execution interval timers
 │   ├── main.py                  
 │   ├── tasks.py                 # Wraps Gateway APIs in timed interval routines
 │   ├── logger.py                # Intercepts log formats translating properties to JSON
 │   └── Dockerfile
+├── scraper-service/             # Playwright-based platform scrapers
+│   ├── main.py                  # FastAPI /scrape and /discover/dorks endpoints
+│   ├── scrapers/                # Platform scrapers (naukri, linkedin, internshala, unstop, google_dork)
+│   └── Dockerfile
+├── scripts/                     # Local validation and state reset scripts
+├── tests/                       # Unit, integration, and contract test suites
+├── .env.example                 # Template environment configuration
 ├── docker-compose.yml           # Core network mapping execution environments
+├── Makefile                     # Convenience targets (e.g. make reset)
 └── README.md
 ```
 
@@ -333,14 +377,9 @@ pytest tests/integration
 Validates local inter-service message bus streams utilizing `testcontainers` initializing raw Postgres and Redis nodes specifically for testing workflows.
 
 ```bash
-pytest tests/contracts
+pytest tests/contract
 ```
-Asserts schema integrity among disjoint services expecting uniform HTTP data body formats.
-
-```bash
-pytest tests/e2e
-```
-Fires browser-based integration actions traversing full API endpoints across unified proxy configurations simulating typical dashboard flows.
+Asserts schema integrity among disjoint services expecting uniform HTTP/stream data body formats.
 
 ### Adding a new spider
 
@@ -367,9 +406,9 @@ class NewStartupSpider(scrapy.Spider):
 
 ### Adding a new job platform
 
-1. Within `scraper-service/scripts`, attach a new class utilizing the abstract BaseScraper.
+1. Within `scraper-service/scrapers/`, add a new class extending `BaseScraper` (`base.py`).
 2. Structure internal `Playwright` navigation commands targeting complex JavaScript forms.
-3. Append mapping identifiers onto the primary `/api/scrape` incoming interface.
+3. Register the platform identifier in `scraper-service/main.py` for `/scrape`.
 
 ## API reference
 
@@ -572,29 +611,36 @@ curl -X POST "http://localhost:8080/api/agent/chat" \
   -d '{"message": "Find python backend developer jobs in Bangalore", "context": {"mode": "search"}}'
 ```
 
-#### POST /api/agent/search
-Triggers an interactive intent-driven search across Google dorks, DuckDuckGo, and ATS APIs (Lever, Greenhouse, Ashby).
+#### POST /api/agent-search
+Triggers an interactive intent-driven search across DuckDuckGo and public ATS APIs (Lever, Greenhouse, Ashby). Results stream live via `GET /api/agent-search/{search_id}/stream`, and selected jobs can be saved via `POST /api/agent-search/{search_id}/save` or inspected via `GET /api/agent-search/searches`.
 
 | Param | Type | Default | Description |
 | --- | --- | --- | --- |
-| (Body) | JSON | `Required` | Accepts `query`, `max_age_days` (default 14), and `limit`. |
+| (Body) | JSON | `Required` | Accepts `query` and optional `filters` (`stack`, `location`, `max_age_days`, `experience_years`, `remote`). |
 
 ```bash
-curl -X POST "http://localhost:8080/api/agent/search" \
+curl -X POST "http://localhost:8080/api/agent-search" \
   -H "Content-Type: application/json" \
-  -d '{"query": "Backend Engineer Python", "max_age_days": 7}'
+  -d '{"query": "Backend Engineer Python", "filters": {"max_age_days": 7}}'
 ```
+
+#### Additional Gateway endpoints
+- **Operations & Crawling**: `GET /api/health`, `GET /api/summary`, `GET /api/pipeline-status`, `POST /api/crawl`, `GET /api/jobs/export`
+- **Email & Digest**: `POST /api/digest`, `POST /api/emails/{email_id}/send`, `PATCH /api/emails/{email_id}/status`
+- **Gemini Agent**: `POST /api/agent/enhance-resume`, `POST /api/agent/draft-email`, `GET /api/agent/sessions/{session_id}`
+- **Referral Outreach**: `POST /api/referral/import`, `GET /api/referral/contacts`, `GET/PATCH/POST /api/referral/contacts/{path}`, `GET/POST /api/referral/queue/{path}`, `GET /api/referral/stats`, `GET/POST /api/referral/templates` (and `/api/referral/templates/{path}`)
 
 ## Roadmap
 
 Built:
-- [x] Web crawler (Wellfound, YC, Remotive)
+- [x] Web crawler (Wellfound, YC, Remotive, Cutshort, Glassdoor, GitHub Orgs)
 - [x] Platform scraper (Naukri, LinkedIn, Internshala, Unstop)
 - [x] Job aggregation with deduplication
 - [x] Contact discovery via OSINT
 - [x] Cold email generation (Jinja2 + Ollama)
 - [x] Interactive AI Agent Assistant (Gemini 2.0)
 - [x] Intent-driven job search engine with direct ATS connectors (Lever, Greenhouse, Ashby)
+- [x] Referral outreach service (LinkedIn CSV import, role classification, daily queue) & Chrome/Edge extension
 - [x] API key authentication & secure gateway
 - [x] API gateway with single-page dashboard
 - [x] Automated scheduling
